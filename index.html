@@ -150,7 +150,30 @@ const $=id=>document.getElementById(id);
 const budgetFor=(c,m)=>(S.budgets[m]&&S.budgets[m][c.id]!=null)?S.budgets[m][c.id]:c.budget;
 const catById=id=>S.cats.find(c=>c.id===id);
 const spentIn=(cid,m,skip)=>S.tx.filter(t=>t.cat===cid&&ym(t.date)===m&&t.id!==skip).reduce((a,t)=>a+t.amount,0);
-const parseAmt=v=>{v=String(v||'').replace(/[^0-9.,-]/g,'');if(/,\d{1,2}$/.test(v)&&!v.includes('.'))v=v.replace(',','.');return Math.round(Math.abs(parseFloat(v.replace(/,/g,'')))*100)/100||0};
+// Wallet capture parsing: handles ?amount=&merchant= (Transaction trigger) and ?t=&b= (notification trigger)
+const parseAmt=v=>{v=String(v||'').replace(/[^0-9.,]/g,'');const d=Math.max(v.lastIndexOf('.'),v.lastIndexOf(','));
+ if(d>=0&&v.length-d-1<=2&&v.length-d-1>0)v=v.slice(0,d).replace(/[.,]/g,'')+'.'+v.slice(d+1);else v=v.replace(/[.,]/g,'');
+ return Math.round(Math.abs(parseFloat(v))*100)/100||0};
+const AMT_RE=/(?:£|GBP|gbp)\s*(\d{1,3}(?:[,\s]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)|(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:[.,]\d{1,2})?)\s*(?:£|GBP|gbp)|(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})/;
+function findAmt(s){const m=String(s||'').match(AMT_RE);return m?parseAmt(m[1]||m[2]||m[3]):0}
+const GENERIC=/^(apple pay|wallet|apple wallet|apple card|payment|transaction|purchase|card payment|new transaction|spent|you spent|visa|mastercard|amex|monzo|starling|revolut|barclays|hsbc|lloyds|natwest|santander|halifax|nationwide|chase|first direct|tsb|virgin money|metro bank|co-?op bank)$/i;
+function cleanMer(s){s=String(s||'').replace(AMT_RE,' ').replace(/\b(with|using|on|via)\s+(apple pay|visa|mastercard|debit|credit|card|amex)\b.*$/i,'').replace(/\b(paid|payment|purchase|spent|you spent|charged|card ending( in)?\s*\d+|ending( in)?\s*\d+)\b/gi,' ').replace(/[·•|:]+/g,' ').replace(/\s+/g,' ').trim().replace(/^(at|to|from)\s+/i,'').replace(/[.,;-]+$/,'').trim();
+ return s.length>1&&!GENERIC.test(s)&&!/^\d+$/.test(s)?s.slice(0,60):''}
+function merFromBody(b){b=String(b||'');const m=b.match(/\b(?:at|to)\s+([A-Z0-9][^.,\n]*?)(?:\s+(?:with|using|on|via|for)\b|[.,\n]|$)/i);return m?cleanMer(m[1]):''}
+// Returns {kind:'pay'|'skip'|'unparsed', amount, merchant, raw, why}
+function readCapture(search){const p=new URLSearchParams(search);
+ const has=k=>p.has(k)&&p.get(k).trim()!=='';
+ if(!has('amount')&&!has('merchant')&&!has('t')&&!has('b'))return null;
+ // Merchant is often last and may contain an unencoded & (e.g. "M&S"): take the raw tail after merchant=
+ let mer=p.get('merchant')||'';const raw=search.match(/[?&]merchant=(.*)$/);
+ if(raw&&!/[?&](amount|t|b|category)=/.test(raw[1])){try{mer=decodeURIComponent(raw[1].replace(/\+/g,' '))}catch(e){mer=raw[1]}}
+ const t=(p.get('t')||'').trim(),b=(p.get('b')||'').trim(),a=(p.get('amount')||'').trim();
+ const all=[a,mer,t,b].join(' ');const rawTxt=[t,b].filter(Boolean).join(' — ')||[a,mer].filter(Boolean).join(' · ');
+ if(/declin|insufficient|not approved|failed|unsuccessful|blocked/i.test(all))return{kind:'skip',why:'Declined payment ignored',raw:rawTxt};
+ if(/refund|reversed|reversal|returned|credited|received from|money in|cashback/i.test(all)||/^\s*\+/.test(a))return{kind:'skip',why:'Refund not logged as a spend',raw:rawTxt};
+ const amount=(a&&parseAmt(a))||findAmt(b)||findAmt(t)||findAmt(mer);
+ const merchant=cleanMer(mer)||cleanMer(t)||merFromBody(b)||merFromBody(t)||cleanMer(b);
+ return amount?{kind:'pay',amount,merchant,raw:rawTxt}:{kind:'unparsed',amount:0,merchant,raw:rawTxt}}
 const ico=c=>`<span class="ico" style="background:${c?c.color+'26':'var(--card2)'}">${c?esc(c.emoji):'❓'}</span>`;
 const tint=(s,b)=>s>b?'var(--bad)':s>b*.85?'var(--warn)':null;
 
@@ -237,8 +260,8 @@ function pick(id,cid){const t=S.tx.find(x=>x.id===id),prev={cat:t.cat,note:t.not
  const c=catById(cid),m=ym(t.date),l=budgetFor(c,m)-spentIn(cid,m);
  toast(`${c.emoji} ${c.name}: ${l<0?fmt(-l)+' over':fmt(l)+' left'}`,()=>{Object.assign(t,prev);save();render()});
  const next=S.tx.find(x=>!x.cat);render();next?allocate(next.id):close_()}
-function editTx(id){const t=id?S.tx.find(x=>x.id===id):{date:now()};
- sheet(`<h3 style="font-size:24px">${id?'Edit':'Add'} payment</h3><label for="fa">Amount</label><input id="fa" inputmode="decimal" value="${t.amount??''}" placeholder="£0.00" style="font-size:28px;font-weight:700"><label for="fm">Where</label><input id="fm" value="${esc(t.merchant||'')}" placeholder="e.g. Tesco"><label for="fd">Date</label><input id="fd" type="date" value="${localDay(new Date(t.date))}"><label for="fc">Category</label><select id="fc"><option value="">Choose after saving</option>${S.cats.map(c=>`<option value="${c.id}" ${c.id===t.cat?'selected':''}>${esc(c.emoji+' '+c.name)}</option>`).join('')}</select>
+function editTx(id,pre){const t=id?S.tx.find(x=>x.id===id):{date:now(),merchant:pre?.merchant||''};
+ sheet(`<h3 style="font-size:24px">${id?'Edit':'Add'} payment</h3>${pre?.raw?`<div class="mut" style="font-size:14px">Couldn't read the amount from your card alert, so check it here:<br><b>${esc(pre.raw)}</b></div>`:''}<label for="fa">Amount</label><input id="fa" inputmode="decimal" value="${t.amount??''}" placeholder="£0.00" style="font-size:28px;font-weight:700"><label for="fm">Where</label><input id="fm" value="${esc(t.merchant||'')}" placeholder="e.g. Tesco"><label for="fd">Date</label><input id="fd" type="date" value="${localDay(new Date(t.date))}"><label for="fc">Category</label><select id="fc"><option value="">Choose after saving</option>${S.cats.map(c=>`<option value="${c.id}" ${c.id===t.cat?'selected':''}>${esc(c.emoji+' '+c.name)}</option>`).join('')}</select>
  ${id?'':'<label style="display:flex;gap:10px;align-items:center;font-size:15px;color:var(--ink)"><input type="checkbox" id="frep" style="width:22px;height:22px"> Repeats every month</label>'}<div class="btns"><button data-a="close">Cancel</button><button class="pri" data-a="savetx" data-id="${id||''}">Save</button></div>`);if(!id)setTimeout(()=>$('fa').focus(),300)}
 function saveTx(id){const a=parseAmt($('fa').value);if(!a)return toast('Enter an amount');
  const d=$('fd').value||localDay(),mer=$('fm').value.trim(),c=$('fc').value||null;let t=id?S.tx.find(x=>x.id===id):null;
@@ -261,7 +284,7 @@ const DEMO=[['Tesco Express',12.5],['Pret A Manger',7.2],['TfL Travel',2.8],['Bo
 function demo(){const[mer,a]=DEMO[Math.floor(Math.random()*DEMO.length)];close_();setTimeout(()=>allocate(addPayment(a,mer,null,'demo').id),250)}
 const appUrl=()=>location.origin+location.pathname;
 function guide(){sheet(`<h3 style="font-size:24px">Connect Apple Pay</h3><p class="mut">About 3 minutes, once. After that every Apple Pay tap opens this app ready to sort.</p>
- <ol class="steps"><li>Open the <b>Shortcuts</b> app, tap <b>Automation</b>, then <b>+</b>.</li><li>Choose <b>Transaction</b>. Pick your cards, keep all categories, set <b>Run Immediately</b>. Tap Next, then <b>New Blank Automation</b>.</li><li>Add the action <b>URL Encode</b> and set its input to <b>Shortcut Input › Merchant</b>.</li><li>Add the action <b>URL</b>. Paste the link below, then insert <b>Shortcut Input › Amount</b> after <code>amount=</code> and <b>URL Encoded Text</b> after <code>merchant=</code>.</li><li>Add the action <b>Open URLs</b>. Done.</li></ol>
+ <ol class="steps"><li>Open <b>Shortcuts</b> › <b>Automation</b> › <b>+</b> › <b>Transaction</b>. Pick your cards, keep all categories, choose <b>Run Immediately</b>, then <b>New Blank Automation</b>.</li><li>Add the action <b>Open URLs</b> and paste the link below.</li><li>After <code>amount=</code> tap <b>Select Variable</b> › <b>Transaction</b> (not Shortcut Input), tap the new pill and choose <b>Amount</b>.</li><li>After <code>merchant=</code> add <b>Transaction</b> again and choose <b>Merchant</b> (or <b>Name</b> if Merchant isn't listed).</li><li>Tap <b>Done</b>. A £ sign or commas in the amount are fine.</li></ol>
  <div class="code" id="lnk">${esc(appUrl())}?amount=&amp;merchant=</div><div class="btns" style="margin-top:6px"><button data-a="copy">Copy link</button></div>
  <p class="mut">Works with Apple Pay on iPhone. Physical card taps don't trigger it, so add those with +.</p><div class="btns"><button class="pri" data-a="close">Got it</button></div>`)}
 function feedback(){sheet(`<h3 style="font-size:24px">Send feedback</h3><p class="mut">What worked, what confused you, what's missing? Tap Share to send it by text, WhatsApp or email.</p><textarea id="fb" placeholder="I liked… I got stuck when… I wish it could…"></textarea><div class="btns"><button data-a="close">Cancel</button><button class="pri" data-a="sendfb">Share</button></div>`);setTimeout(()=>$('fb').focus(),300)}
@@ -323,11 +346,16 @@ $('prev').onclick=()=>shift(-1);$('next').onclick=()=>shift(1);
 $('add').onclick=()=>editTx();
 if(PREVIEW){$('title').innerHTML='Budget <span class="mut" style="font-weight:500">preview</span>'}
 
-// Incoming payment from the iPhone Shortcut: ?amount=12.50&merchant=Tesco[&category=Groceries]
-const p=new URLSearchParams(location.search);let opened=null;
-if(p.has('amount')){const amount=parseAmt(p.get('amount')),merchant=(p.get('merchant')||'').trim();history.replaceState(null,'',location.pathname);
- if(amount){const dup=S.tx.find(t=>t.amount===amount&&t.merchant===merchant&&Date.now()-new Date(t.date)<120000);opened=dup||addPayment(amount,merchant,p.get('category'),'wallet')}}
+// Incoming payment from the iPhone Shortcut: ?amount=£12.50&merchant=Tesco[&category=Groceries] or ?t=<notification title>&b=<notification body>
+const qs=location.search,cap=readCapture(qs),p=new URLSearchParams(qs);let opened=null,capFail=null;
+if(cap){history.replaceState(null,'',location.pathname);
+ const key=qs,last=JSON.parse(localStorage.getItem('lastCap')||'{}'),seen=last.k===key&&Date.now()-last.at<60000;
+ localStorage.setItem('lastCap',JSON.stringify({k:key,at:Date.now()}));
+ if(cap.kind==='skip')setTimeout(()=>toast(cap.why),400);
+ else if(cap.kind==='unparsed'){if(!seen)capFail=cap}
+ else{const dup=S.tx.find(t=>t.amount===cap.amount&&t.merchant===cap.merchant&&Date.now()-new Date(t.date)<120000);opened=dup||(seen?null:addPayment(cap.amount,cap.merchant,p.get('category'),'wallet'))}}
 applyRecurring();render();
+if(capFail){if(!S.onboarded){S.onboarded=true;save()}editTx(null,{merchant:capFail.merchant,raw:capFail.raw})}
 if(opened){if(!S.onboarded){S.onboarded=true;save()}opened.cat?toast('Saved to '+catById(opened.cat).name):allocate(opened.id)}
 else if(!S.onboarded)welcome();
 if(!PREVIEW&&'serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
