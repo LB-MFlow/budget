@@ -1,0 +1,11 @@
+{
+  // Pending payment inbox for the Budget app. Deployed by Cloudflare Workers Builds from this folder.
+  "name": "budget-inbox",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "observability": { "enabled": false },
+  "vars": { "ALLOWED_ORIGINS": "https://lb-mflow.github.io" },
+  "durable_objects": { "bindings": [{ "name": "INBOX", "class_name": "Inbox" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Inbox"] }]
+}

@@ -125,7 +125,7 @@ ol.steps{padding-left:20px;margin:8px 0}ol.steps li{margin:6px 0}
 <div class="toast" id="toast"></div>
 <script>
 {
-const PREVIEW=false, VERSION='0.3';
+const PREVIEW=false, VERSION='0.5';
 const KEY='budget.v1';
 const COLORS=['#17b26a','#f97316','#2f8cff','#8b5cf6','#ec4899','#eab308','#14b8a6','#64748b','#ef4444','#0ea5e9','#84cc16','#a855f7'];
 const fmt=(n,d=2)=>new Intl.NumberFormat('en-GB',{style:'currency',currency:'GBP',minimumFractionDigits:d,maximumFractionDigits:d}).format(n||0);
@@ -215,7 +215,7 @@ function render(){
   <h2>Income and payday</h2><div class="card"><div class="set" style="grid-template-columns:1fr 120px"><div><div style="font-weight:600">Monthly take-home pay</div><div class="mut">Optional. Shows what's left to budget</div></div><input inputmode="decimal" id="inc" value="${S.income||''}" placeholder="£0" aria-label="Monthly take-home pay"></div>
   <div class="set" style="grid-template-columns:1fr 120px"><div><div style="font-weight:600">Budget month starts on</div><div class="mut">Set to your payday to budget pay to pay</div></div><select id="pday" aria-label="Budget month start day">${Array.from({length:28},(_,i)=>`<option value="${i+1}" ${i+1===P?'selected':''}>${i+1===1?'1st (calendar)':ord(i+1)}</option>`).join('')}</select></div></div>
   <h2>Repeating payments <small>${(S.recurring||[]).length} set up</small></h2><div class="card">${(S.recurring||[]).map(r=>{const c=catById(r.cat);return `<button class="row" data-rec="${r.id}">${ico(c)}<div><div class="t">${esc(r.name)}</div><div class="mut">Every month on the ${ord(r.day)} · ${c?esc(c.name):'No category'}</div></div><b class="num">${fmt(r.amount)}</b></button>`}).join('')||'<div class="mut">Rent, bills and subscriptions added for you on the day they go out.</div>'}<button class="link" data-rec="">+ Add a repeating payment</button></div>
-  <h2>Apple Pay</h2><div class="card" style="padding:4px 16px"><button class="link" data-a="guide">How to connect Apple Pay →</button><button class="link" data-a="demo">Try a sample payment →</button></div>
+  <h2>Apple Pay</h2><div class="card" style="padding:4px 16px"><button class="link" data-a="guide">How to connect Apple Pay →</button><button class="link" data-a="inbox">Never miss a tap ${ibxOn()?'<span class="mut">· On</span>':''} →</button><button class="link" data-a="demo">Try a sample payment →</button></div>
   <h2>Testing</h2><div class="card" style="padding:4px 16px"><button class="link" data-a="feedback">Send feedback →</button><button class="link" data-a="welcome">Show the welcome tour →</button></div>
   <h2>Your data</h2><div class="card"><div class="mut">Everything is stored only on this phone. Nothing is sent anywhere.</div><div class="btns"><button data-a="export">Backup</button><button data-a="csv">Spreadsheet</button><button data-a="import">Restore</button></div><input type="file" id="imp" accept=".json,application/json" hidden><button class="link" style="color:var(--bad)" data-a="reset">Erase all data</button></div>
   <p class="mut" style="text-align:center">Budget v${VERSION}</p>`;
@@ -283,6 +283,44 @@ function addPayment(amount,merchant,category,src){const t={id:uid(),amount,merch
 const DEMO=[['Tesco Express',12.5],['Pret A Manger',7.2],['TfL Travel',2.8],['Boots',6.99],['Amazon',24.99],['Costa Coffee',3.65],['Shell',48.1],['Deliveroo',18.4]];
 function demo(){const[mer,a]=DEMO[Math.floor(Math.random()*DEMO.length)];close_();setTimeout(()=>allocate(addPayment(a,mer,null,'demo').id),250)}
 const appUrl=()=>location.origin+location.pathname;
+// Pending inbox (optional): the Shortcut also drops each tap into a private online inbox, so taps are never lost
+// when the app can't open (e.g. while navigating). Holds only amount, merchant and time; collected items are deleted.
+const INBOX_DEFAULT='';
+const ibx=()=>S.inbox||{};
+const ibxBase=()=>(ibx().url||INBOX_DEFAULT).replace(/\/+$/,'');
+const ibxOn=()=>!!(ibx().key&&ibxBase());
+const ibxAddUrl=()=>`${ibxBase()}/i/${ibx().key}/add?amount=&merchant=`;
+const normM=s=>String(s||'').toLowerCase().replace(/[^a-z0-9]/g,'');
+function newKey(){const b=crypto.getRandomValues(new Uint8Array(18));return btoa(String.fromCharCode(...b)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
+// Already logged? Same amount + merchant close in time (app route or manual entry the same day)
+function alreadyLogged(amount,merchant,at){return S.tx.some(t=>{if(Math.abs(t.amount-amount)>.005)return false;
+ const sameM=!t.merchant||!merchant||normM(t.merchant)===normM(merchant)||normM(t.merchant).includes(normM(merchant))||normM(merchant).includes(normM(t.merchant));if(!sameM)return false;
+ const d=new Date(t.date);return t.src==='manual'?localDay(d)===localDay(new Date(at)):Math.abs(d-at)<15*6e4})}
+let ibxBusy=false;
+async function pullInbox(quiet){if(!ibxOn()||ibxBusy||PREVIEW)return 0;ibxBusy=true;const I=S.inbox;
+ try{const r=await fetch(`${ibxBase()}/i/${I.key}`,{cache:'no-store'});if(!r.ok)throw new Error(r.status);
+  const {items=[]}=await r.json();const done=[],added=[];I.seen=I.seen||[];
+  for(const it of items){done.push(it.id);const sig=it.id+':'+it.at;if(I.seen.includes(sig))continue;I.seen.push(sig);
+   const cap=readCapture('?amount='+encodeURIComponent(it.amount)+'&merchant='+encodeURIComponent(it.merchant));
+   if(!cap||cap.kind==='skip')continue;
+   if(cap.kind==='unparsed')continue;
+   if(alreadyLogged(cap.amount,cap.merchant,it.at))continue;
+   const t={id:uid(),amount:cap.amount,merchant:cap.merchant,cat:null,date:new Date(it.at).toISOString(),src:'inbox'};S.tx.push(t);added.push(t)}
+  I.seen=I.seen.slice(-300);I.last=Date.now();I.err='';save();
+  if(done.length)fetch(`${ibxBase()}/i/${I.key}/ack`,{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({ids:done})}).catch(()=>{});
+  if(added.length){render();if(!quiet&&!$('sheet').classList.contains('on')){toast(added.length===1?'1 payment caught while you were busy':added.length+' payments caught while you were busy');setTimeout(()=>allocate(added[0].id),600)}}
+  return added.length}
+ catch(e){I.err=navigator.onLine===false?'Offline':'Couldn’t reach inbox';save();return 0}
+ finally{ibxBusy=false}}
+function inboxSheet(){const on=ibxOn(),I=ibx();
+ sheet(`<h3 style="font-size:24px">Never miss a tap</h3><p class="mut">If the app can't open when you pay (navigation, calls, phone locked), your Shortcut drops the payment into a private inbox. Next time you open the app it's waiting to sort.</p>
+ <p class="mut" style="font-size:14px">Only the amount, shop name and time are sent. Each phone has its own secret link, nothing is shared, and payments are deleted as soon as the app collects them (or after 7 days).</p>
+ ${INBOX_DEFAULT?'':`<label for="ibu">Inbox server</label><input id="ibu" value="${esc(I.url||'')}" placeholder="https://budget-inbox.….workers.dev" autocapitalize="off" autocorrect="off">`}
+ ${on?`<label>Your Shortcut link</label><div class="code" id="lnk">${esc(ibxAddUrl())}</div><div class="btns" style="margin-top:6px"><button data-a="copy">Copy link</button><button data-a="ibxtest">Check now</button></div>
+ <p class="mut" style="font-size:14px">${I.err?esc(I.err):I.last?'Last checked '+new Date(I.last).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}):'Not checked yet'}</p>
+ <ol class="steps"><li>In your payment automation, add <b>Get Contents of URL</b> <i>above</i> Open URLs.</li><li>Paste the link above, then after <code>amount=</code> add <b>Transaction › Amount</b> and after <code>merchant=</code> add <b>Transaction › Merchant</b> (via URL Encode).</li><li>Keep your Open URLs step as it is. Duplicates are skipped.</li></ol>
+ <div class="btns"><button class="del" data-a="ibxoff">Turn off</button><button class="pri" data-a="close">Done</button></div>`
+ :`<div class="btns"><button data-a="close">Not now</button><button class="pri" data-a="ibxon">Turn on</button></div>`}`)}
 function guide(){sheet(`<h3 style="font-size:24px">Connect Apple Pay</h3><p class="mut">About 3 minutes, once. After that every Apple Pay tap opens this app ready to sort.</p>
  <ol class="steps"><li>Open <b>Shortcuts</b> › <b>Automation</b> › <b>+</b> › <b>Transaction</b>. Pick your cards, keep all categories, choose <b>Run Immediately</b>, then <b>New Blank Automation</b>.</li><li>Add the action <b>Open URLs</b> and paste the link below.</li><li>After <code>amount=</code> tap <b>Select Variable</b> › <b>Transaction</b> (not Shortcut Input), tap the new pill and choose <b>Amount</b>.</li><li>After <code>merchant=</code> add <b>Transaction</b> again and choose <b>Merchant</b> (or <b>Name</b> if Merchant isn't listed).</li><li>Tap <b>Done</b>. A £ sign or commas in the amount are fine.</li></ol>
  <div class="code" id="lnk">${esc(appUrl())}?amount=&amp;merchant=</div><div class="btns" style="margin-top:6px"><button data-a="copy">Copy link</button></div>
@@ -325,7 +363,11 @@ const ACT={close:close_,
  del:tx=>ask('Delete this payment?',()=>{const i=S.tx.findIndex(x=>x.id===tx),old=S.tx[i];S.tx.splice(i,1);save();close_();render();toast('Payment deleted',()=>{S.tx.push(old);save();render()})}),
  savetx:(tx,D)=>saveTx(D.id),savecat:(tx,D)=>saveCat(D.id),
  delcat:(tx,D)=>ask('Delete this category? Its payments will need sorting again.',()=>{S.cats=S.cats.filter(c=>c.id!==D.id);S.tx.forEach(t=>{if(t.cat===D.id)t.cat=null});save();close_();render()}),
- guide,demo,feedback,csv:exportCsv,saverec:(tx,D)=>saveRec(D.id),delrec:(tx,D)=>ask('Delete this repeating payment? Past payments stay.',()=>{S.recurring=S.recurring.filter(r=>r.id!==D.id);save();close_();render()}),sendfb:sendFb,welcome:()=>{ob=0;welcome()},export:exportData,import:()=>$('imp').click(),
+ guide,demo,feedback,inbox:inboxSheet,
+ ibxon:()=>{const u=($('ibu')?.value||'').trim();if(!INBOX_DEFAULT&&!/^https:\/\/[^\s/]+\.[^\s/]+/.test(u))return toast('Paste the inbox server address');S.inbox={url:INBOX_DEFAULT?'':u,key:newKey(),seen:[]};save();inboxSheet();pullInbox(true).then(()=>inboxSheet())},
+ ibxoff:()=>ask('Turn off the inbox? Your Shortcut link will stop working.',()=>{delete S.inbox;save();close_();render()}),
+ ibxtest:()=>pullInbox(true).then(n=>{inboxSheet();toast(ibx().err||(n?n+' collected':'Inbox connected · nothing waiting'))}),
+csv:exportCsv,saverec:(tx,D)=>saveRec(D.id),delrec:(tx,D)=>ask('Delete this repeating payment? Past payments stay.',()=>{S.recurring=S.recurring.filter(r=>r.id!==D.id);save();close_();render()}),sendfb:sendFb,welcome:()=>{ob=0;welcome()},export:exportData,import:()=>$('imp').click(),
  reset:()=>ask('Erase every payment and category on this phone?',()=>{S=fresh();save();render();ob=0;welcome()}),
  copy:()=>{navigator.clipboard?.writeText($('lnk').textContent).then(()=>toast('Link copied'),()=>toast('Press and hold the link to copy'))},
  obnext:()=>{if(ob<2){ob++;welcome()}else{document.querySelectorAll('[data-obb]').forEach(i=>{catById(i.dataset.obb).budget=parseAmt(i.value)});if($('obinc'))S.income=parseAmt($('obinc').value);S.onboarded=true;save();close_();render();toast('You’re all set')}},
@@ -358,6 +400,7 @@ applyRecurring();render();
 if(capFail){if(!S.onboarded){S.onboarded=true;save()}editTx(null,{merchant:capFail.merchant,raw:capFail.raw})}
 if(opened){if(!S.onboarded){S.onboarded=true;save()}opened.cat?toast('Saved to '+catById(opened.cat).name):allocate(opened.id)}
 else if(!S.onboarded)welcome();
+pullInbox(!!(opened||capFail));document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')pullInbox()});
 if(!PREVIEW&&'serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
 window.__T={get S(){return S},allocate,pick,editTx,saveTx,demo};
 }
